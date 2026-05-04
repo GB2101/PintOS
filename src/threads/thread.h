@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "threads/synch.h"
 
 /* States in a thread's life cycle. */
 enum thread_status
@@ -92,15 +93,13 @@ struct thread
 
     /* Shared between thread.c and synch.c. */
     struct list_elem elem;              /* List element. */
-    struct list_elem don_elem;          /*List element to be used in the donation list*/
 
    /* Attribute which will indicate when the thread will be ready 
    to transition between BLOCKED and READY */
     int64_t wakeup_time;
 
-    int original_priority;           /*Original priority of the thread*/     
-    struct list donations;           /*List of priorities donated to the thread*/
-    struct lock *required_lock;      /*Lock required in order to execute the thread*/
+   struct list child_list; //Child threads
+   struct child *parent_child; // Pointer to the parent thread
 
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
@@ -110,6 +109,20 @@ struct thread
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */
   };
+
+
+
+struct child {
+  tid_t tid;   //ID
+  int load_status;   //0 = failed, 1 = success    
+  int exit_status;   //Exit code
+  bool waited;       //Checks if child is already waiting
+
+  struct semaphore sema_load;   //Synchronize execution
+  struct semaphore sema_exit;    //Synchronize waiting
+
+  struct list_elem elem;   //Element representing a child in a list
+};
 
 /* If false (default), use round-robin scheduler.
    If true, use multi-level feedback queue scheduler.
@@ -148,8 +161,5 @@ int thread_get_nice (void);
 void thread_set_nice (int);
 int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
-
-void refresh_priority(struct thread *t);
-bool has_higher_priority (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED);
 
 #endif /* threads/thread.h */

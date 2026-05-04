@@ -1,3 +1,5 @@
+#define USERPROG
+
 #include "userprog/process.h"
 #include <debug.h>
 #include <inttypes.h>
@@ -17,9 +19,15 @@
 #include "threads/palloc.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/malloc.h"
+
+struct exec_args {
+  char *cmd_line; //identifier of operation
+  struct child *ch; //child thread
+};
 
 static thread_func start_process NO_RETURN;
-static bool load (const char *cmdline, void (**eip) (void), void **esp);
+static bool load (const char *file_name, char *cmdline, void (**eip) (void), void **esp);
 
 /* Starts a new thread running a user program loaded from
    FILENAME.  The new thread may be scheduled (and may even exit)
@@ -38,32 +46,109 @@ process_execute (const char *file_name)
     return TID_ERROR;
   strlcpy (fn_copy, file_name, PGSIZE);
 
+  // Create and init aux structure
+  struct child *ch = malloc(sizeof(struct child));
+  if (ch == NULL) {
+    palloc_free_page(fn_copy);
+    return TID_ERROR;
+  }
+
+  sema_init(&ch->sema_load, 0);
+  sema_init(&ch->sema_exit, 0);
+  ch->waited = false;
+
+  // Create struct to pass data to start_process
+
+  struct exec_args *args = malloc(sizeof(struct exec_args));
+  args->cmd_line = fn_copy;
+  args->ch = ch;
+
+  // Get first token of the command
+  char *fn_copy2 = palloc_get_page(0);
+  if (fn_copy2 == NULL) {
+    palloc_free_page(fn_copy);
+    free(ch);
+    return TID_ERROR;
+  }
+
+  strlcpy(fn_copy2, file_name, PGSIZE);
+
+  char *save_ptr;
+  char *prog_name = strtok_r(fn_copy2, " ", &save_ptr);
+
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
-  if (tid == TID_ERROR)
-    palloc_free_page (fn_copy); 
+  tid = thread_create(prog_name, PRI_DEFAULT, start_process, args);
+
+  palloc_free_page(fn_copy2);
+
+  if (tid == TID_ERROR) {
+    palloc_free_page(fn_copy);
+    free(ch);
+    return TID_ERROR;
+  }
+
+  ch->tid = tid;
+
+  // Add child struct to the child list
+  list_push_back(&thread_current()->child_list, &ch->elem);
+
+  // Wait for load to finish (synchronization with start_process)
+  sema_down(&ch->sema_load);
+
+  // Check if load ocurred without errors
+  if (ch->load_status == 0)
+    return TID_ERROR;
+
   return tid;
 }
 
 /* A thread function that loads a user process and starts it
    running. */
 static void
-start_process (void *file_name_)
+start_process (void *args_)
 {
-  char *file_name = file_name_;
+  // Arguments used to load and validate process
+  struct exec_args *args = args_;
+  char *file_name = args->cmd_line;
+  struct child *ch = args->ch;
+
   struct intr_frame if_;
   bool success;
+
+  free(args); 
+
+  struct thread *cur = thread_current();
+  cur->parent_child = ch;
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
   if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
   if_.cs = SEL_UCSEG;
   if_.eflags = FLAG_IF | FLAG_MBS;
-  success = load (file_name, &if_.eip, &if_.esp);
+
+  //Copy two version of filename, one will be just the first chars before ' '
+  char *cmd_line = palloc_get_page(0);
+  char *cmd_copy = palloc_get_page(0);
+
+  if (cmd_line == NULL || cmd_copy == NULL)
+      thread_exit();
+
+  strlcpy(cmd_line, file_name, PGSIZE);
+  strlcpy(cmd_copy, file_name, PGSIZE);
+
+  char *save_ptr;
+  char *file_name_arg = strtok_r(cmd_copy, " ", &save_ptr);
+
+  success = load(file_name_arg, cmd_line, &if_.eip, &if_.esp);
+
+  // Sends a signal to the parent
+  ch->load_status = success ? 1 : 0;
+  sema_up(&ch->sema_load);
 
   /* If load failed, quit. */
   palloc_free_page (file_name);
-  if (!success) 
+
+  if (!success)
     thread_exit ();
 
   /* Start the user process by simulating a return from an
@@ -86,8 +171,37 @@ start_process (void *file_name_)
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
 int
-process_wait (tid_t child_tid UNUSED) 
+process_wait (tid_t child_tid) 
 {
+  struct thread *cur = thread_current();
+  struct list_elem *e;
+
+  /* Iterate through child list, if child_tid is found, 
+  then the current process wait for it to finish */
+  for (e = list_begin(&cur->child_list);
+       e != list_end(&cur->child_list);
+       e = list_next(e))
+  {
+    struct child *ch = list_entry(e, struct child, elem);
+
+    if (ch->tid == child_tid)
+    {
+      if (ch->waited)
+        return -1;
+
+      ch->waited = true;
+
+      sema_down(&ch->sema_exit);
+
+      int status = ch->exit_status;
+
+      list_remove(&ch->elem);
+      free(ch);
+
+      return status;
+    }
+  }
+
   return -1;
 }
 
@@ -95,7 +209,12 @@ process_wait (tid_t child_tid UNUSED)
 void
 process_exit (void)
 {
-  struct thread *cur = thread_current ();
+  struct thread *cur = thread_current();
+
+  if (cur->parent_child != NULL) {
+    cur->parent_child->exit_status = 0;
+    sema_up(&cur->parent_child->sema_exit); //Signals that the process has finished
+  }
   uint32_t *pd;
 
   /* Destroy the current process's page directory and switch back
@@ -124,6 +243,10 @@ process_activate (void)
 {
   struct thread *t = thread_current ();
 
+  //printf("ACTIVATE pagedir = %p\n", t->pagedir);
+
+  if (t->pagedir == NULL) 
+    return;
   /* Activate thread's page tables. */
   pagedir_activate (t->pagedir);
 
@@ -195,7 +318,7 @@ struct Elf32_Phdr
 #define PF_W 2          /* Writable. */
 #define PF_R 4          /* Readable. */
 
-static bool setup_stack (void **esp);
+static bool setup_stack (void **esp, char *cmd_line);
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
@@ -206,7 +329,7 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
    and its initial stack pointer into *ESP.
    Returns true if successful, false otherwise. */
 bool
-load (const char *file_name, void (**eip) (void), void **esp) 
+load (const char *file_name, char *cmd_line, void (**eip) (void), void **esp) 
 {
   struct thread *t = thread_current ();
   struct Elf32_Ehdr ehdr;
@@ -217,6 +340,8 @@ load (const char *file_name, void (**eip) (void), void **esp)
 
   /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
+
+  //Checks if a valid pagedir was created
   if (t->pagedir == NULL) 
     goto done;
   process_activate ();
@@ -302,7 +427,7 @@ load (const char *file_name, void (**eip) (void), void **esp)
     }
 
   /* Set up stack. */
-  if (!setup_stack (esp))
+  if (!setup_stack (esp, cmd_line))
     goto done;
 
   /* Start address. */
@@ -427,7 +552,7 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
 /* Create a minimal stack by mapping a zeroed page at the top of
    user virtual memory. */
 static bool
-setup_stack (void **esp) 
+setup_stack (void **esp, char *cmd_line) 
 {
   uint8_t *kpage;
   bool success = false;
@@ -437,10 +562,75 @@ setup_stack (void **esp)
     {
       success = install_page (((uint8_t *) PHYS_BASE) - PGSIZE, kpage, true);
       if (success)
+      {
         *esp = PHYS_BASE;
+        char *argv[128]; 
+        int argc = 0;
+
+        //Splitting a copy of commandline and saving in argv
+        char *token, *save_ptr;
+        char *cmd_copy = palloc_get_page(0);
+        if(cmd_copy == NULL) thread_exit();
+        strlcpy(cmd_copy, cmd_line, PGSIZE);
+
+        token = strtok_r(cmd_copy, " ", &save_ptr);
+        while(token != NULL)
+        {
+          argv[argc] = token;
+          argc++;
+          token = strtok_r(NULL, " ", &save_ptr);
+        }
+
+        char *arg_addr[128];
+
+        //Saving the arguments in the stack and storing their adresses
+        for (int i = argc - 1; i >= 0; i--)
+        {
+          int len = strlen(argv[i]) + 1;
+          *esp -= len;
+          memcpy(*esp, argv[i], len);
+          arg_addr[i] = *esp;
+        }
+
+        //Alignment and NULL argv[argc]
+        while ((uintptr_t)(*esp) % 4 != 0)
+        {
+          *esp -= 1;
+          *(uint8_t *)(*esp) = 0;
+        }
+
+        //NULL sentinel
+        *esp -= sizeof(char *);
+        *(char **)(*esp) = NULL;
+
+        //Inserting a pointer to the beginning of each argument
+        for (int i = argc - 1; i >= 0; i--)
+        {
+          *esp -= sizeof(char *);
+          *(char **)(*esp) = arg_addr[i];
+        }
+
+        //Beginning of argv, argc and return
+
+        // argv (pointer to argv[0])
+        char **argv_start = (char **)*esp;
+        *esp -= sizeof(char **);
+        *(char ***)(*esp) = argv_start;
+
+        // argc
+        *esp -= sizeof(int);
+        *(int *)(*esp) = argc;
+
+        // fake return address
+        *esp -= sizeof(void *);
+        *(void **)(*esp) = 0;
+
+        palloc_free_page(cmd_copy);
+      }
       else
         palloc_free_page (kpage);
     }
+    
   return success;
 }
 
