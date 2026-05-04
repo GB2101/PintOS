@@ -32,6 +32,8 @@
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 
+bool sema_order (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED);
+
 /* Initializes semaphore SEMA to VALUE.  A semaphore is a
    nonnegative integer along with two atomic operators for
    manipulating it:
@@ -68,7 +70,7 @@ sema_down (struct semaphore *sema)
   old_level = intr_disable ();
   while (sema->value == 0) 
     {
-      list_push_back (&sema->waiters, &thread_current ()->elem);
+      list_insert_ordered(&sema->waiters, &thread_current()->elem, has_higher_priority, NULL);
       thread_block ();
     }
   sema->value--;
@@ -113,11 +115,15 @@ sema_up (struct semaphore *sema)
   ASSERT (sema != NULL);
 
   old_level = intr_disable ();
-  if (!list_empty (&sema->waiters)) 
+  sema->value++;
+  if (!list_empty (&sema->waiters)){
+    list_sort(&sema->waiters, has_higher_priority, NULL);
     thread_unblock (list_entry (list_pop_front (&sema->waiters),
                                 struct thread, elem));
-  sema->value++;
+  }
   intr_set_level (old_level);
+
+  if (!intr_context()) thread_yield();
 }
 
 static void sema_test_helper (void *sema_);
@@ -196,8 +202,27 @@ lock_acquire (struct lock *lock)
   ASSERT (!intr_context ());
   ASSERT (!lock_held_by_current_thread (lock));
 
+  struct thread *cur = thread_current();
+
+  if (lock->holder != NULL) {
+    list_insert_ordered(&lock->holder->donations, &cur->don_elem, has_higher_priority, NULL);
+    cur->required_lock = lock;
+
+    struct thread *t = lock->holder;
+
+    //donates priority of cur to threads in the current chain of locks
+    while (t != NULL && cur->priority > t->priority) {
+      t->priority = cur->priority;
+
+      if (t->required_lock == NULL) break;
+
+      t = t->required_lock->holder;
+    }
+  }
+
   sema_down (&lock->semaphore);
-  lock->holder = thread_current ();
+  cur->required_lock = NULL;
+  lock->holder = cur;
 }
 
 /* Tries to acquires LOCK and returns true if successful or false
@@ -230,6 +255,22 @@ lock_release (struct lock *lock)
 {
   ASSERT (lock != NULL);
   ASSERT (lock_held_by_current_thread (lock));
+
+  struct thread *cur = thread_current();
+
+  struct list_elem *e = list_begin(&cur->donations);
+
+  //removes the threads which do not need to wait for a lock anymore
+  while (e != list_end(&cur->donations)) {
+    struct thread *t = list_entry(e, struct thread, don_elem);
+
+    if (t->required_lock == lock)
+      e = list_remove(e);
+    else
+      e = list_next(e);
+  }
+
+  refresh_priority(cur);
 
   lock->holder = NULL;
   sema_up (&lock->semaphore);
@@ -295,7 +336,7 @@ cond_wait (struct condition *cond, struct lock *lock)
   ASSERT (lock_held_by_current_thread (lock));
   
   sema_init (&waiter.semaphore, 0);
-  list_push_back (&cond->waiters, &waiter.elem);
+  list_insert_ordered(&cond->waiters, &waiter.elem, sema_order, NULL);
   lock_release (lock);
   sema_down (&waiter.semaphore);
   lock_acquire (lock);
@@ -316,9 +357,11 @@ cond_signal (struct condition *cond, struct lock *lock UNUSED)
   ASSERT (!intr_context ());
   ASSERT (lock_held_by_current_thread (lock));
 
-  if (!list_empty (&cond->waiters)) 
+  if (!list_empty (&cond->waiters)){
+    list_sort(&cond->waiters, sema_order, NULL);
     sema_up (&list_entry (list_pop_front (&cond->waiters),
                           struct semaphore_elem, elem)->semaphore);
+  }
 }
 
 /* Wakes up all threads, if any, waiting on COND (protected by
@@ -335,4 +378,19 @@ cond_broadcast (struct condition *cond, struct lock *lock)
 
   while (!list_empty (&cond->waiters))
     cond_signal (cond, lock);
+}
+
+/*function used to order semaphores considering the highest priority thread*/
+bool sema_order (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+
+  struct semaphore_elem *s1 = list_entry(a, struct semaphore_elem, elem);
+  struct semaphore_elem *s2 = list_entry(b, struct semaphore_elem, elem);
+
+  if (list_empty(&s1->semaphore.waiters)) return false;
+  if (list_empty(&s2->semaphore.waiters)) return true;
+
+  struct thread *t1 = list_entry(list_front(&s1->semaphore.waiters), struct thread, elem);
+  struct thread *t2 = list_entry(list_front(&s2->semaphore.waiters), struct thread, elem);
+
+  return t1->priority > t2->priority;
 }
