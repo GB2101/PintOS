@@ -1,5 +1,3 @@
-#define USERPROG
-
 #include "userprog/process.h"
 #include <debug.h>
 #include <inttypes.h>
@@ -10,6 +8,7 @@
 #include "userprog/gdt.h"
 #include "userprog/pagedir.h"
 #include "userprog/tss.h"
+#include "userprog/syscall.h"
 #include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
@@ -233,6 +232,22 @@ process_exit (void)
       pagedir_activate (NULL);
       pagedir_destroy (pd);
     }
+
+	lock_acquire(&fs_lock);
+
+	for (int i = 2; i < 128; i++) {
+		if (cur->fd_table[i] != NULL) {
+			/*Close all files inside thread*/
+			file_close(cur->fd_table[i]);
+			cur->fd_table[i] = NULL;
+		}
+	}
+
+	if (cur->executable != NULL) {
+		file_close(cur->executable); // Close the executable file
+	}
+
+	lock_release(&fs_lock);
 }
 
 /* Sets up the CPU for running user code in the current
@@ -346,6 +361,8 @@ load (const char *file_name, char *cmd_line, void (**eip) (void), void **esp)
     goto done;
   process_activate ();
 
+  lock_acquire(&fs_lock);
+
   /* Open executable file. */
   file = filesys_open (file_name);
   if (file == NULL) 
@@ -353,6 +370,9 @@ load (const char *file_name, char *cmd_line, void (**eip) (void), void **esp)
       printf ("load: %s: open failed\n", file_name);
       goto done; 
     }
+
+	file_deny_write(file); // Deny write to the executable file
+	t->executable = file;  // Save the executable file in the thread structure
 
   /* Read and verify executable header. */
   if (file_read (file, &ehdr, sizeof ehdr) != sizeof ehdr
@@ -437,7 +457,7 @@ load (const char *file_name, char *cmd_line, void (**eip) (void), void **esp)
 
  done:
   /* We arrive here whether the load is successful or not. */
-  file_close (file);
+  lock_release(&fs_lock);
   return success;
 }
 

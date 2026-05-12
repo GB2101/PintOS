@@ -18,7 +18,7 @@ enum thread_status
 /* Thread identifier type.
    You can redefine this to whatever type you like. */
 typedef int tid_t;
-#define TID_ERROR ((tid_t) -1)          /* Error value for tid_t. */
+#define TID_ERROR ((tid_t) - 1) /* Error value for tid_t. */
 
 /* Thread priorities. */
 #define PRI_MIN 0                       /* Lowest priority. */
@@ -102,8 +102,12 @@ struct thread
    struct child *parent_child; // Pointer to the parent thread
 
 #ifdef USERPROG
-    /* Owned by userprog/process.c. */
-    uint32_t *pagedir;                  /* Page directory. */
+	/* Owned by userprog/process.c. */
+	int exit_code;				/* Exit code */
+	int fd_next;				/* Next available file descriptor index */
+	struct file* fd_table[128]; /* File descriptor table */
+	uint32_t* pagedir;			/* Page directory. */
+	struct file* executable;    /* Executable file. */
 #endif
 
     /* Owned by thread.c. */

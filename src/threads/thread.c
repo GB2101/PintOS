@@ -472,6 +472,15 @@ init_thread (struct thread *t, const char *name, int priority)
   old_level = intr_disable ();
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);
+
+#ifdef USERPROG
+  /* FD 0 and 1 are reserved, so the first available file is 2 */
+  t->fd_next = 2;
+  /* Initialize the FD table to all NULLs */
+  for (int i = 0; i < 128; i++) {
+    t->fd_table[i] = NULL;
+  }
+#endif
 }
 
 /* Allocates a SIZE-byte frame at the top of thread T's stack and
